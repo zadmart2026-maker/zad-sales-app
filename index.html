@@ -2801,6 +2801,9 @@ const DAY_AR = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأرب�
 $('#btnReport').onclick = () => {
   // افتراضياً آخر يوم مكتمل: إن كان آخر يوم في البيانات هو اليوم، فالتقرير اليومي ليوم أمس
   $('#rpDate').min = S.minDate; $('#rpDate').max = S.maxDate; $('#rpDate').value = maxS(rpDefaultDate($('#rpType').value), S.minDate);
+  // يظهر من أنواع التقرير المسموح للمستخدم فقط (صلاحيات التقارير)
+  for (const o of $('#rpStyle').options) o.disabled = o.hidden = !rpAllowed(o.value);
+  if (!rpAllowed($('#rpStyle').value)) { const ok = [...$('#rpStyle').options].find(o => !o.disabled); if (!ok) return; $('#rpStyle').value = ok.value; }
   rpHint(); $('#dlgReport').showModal();
 };
 // تقرير الإدارة: نفس النافذة مضبوطة على «للإدارة»، وأسبوعي إن كان النوع المختار يومياً
@@ -2816,6 +2819,8 @@ $('#rpClose').onclick = () => { $('#reportWrap').hidden = true; };
 $('#rpPrint').onclick = () => window.print();
 // تقرير الإدارة التلقائي (للإرسال المجدول بالإيميل): ‎?autoreport=week أو month يبني التقرير لآخر فترة مكتملة،
 // والنتيجة في <html data-autoreport> ‏('ready' أو 'login' أو 'error: …') ليقرأها برنامج الإرسال ويحفظ الصفحة PDF
+// تطبيق الجهاز لمستخدم واحد بلا صلاحيات: كل التقارير مسموحة (الرابط المشترك يحددها حسب صلاحيات المستخدم)
+const rpAllowed = () => true;
 const AUTO_RP = new URLSearchParams(location.search).get('autoreport');
 const autoRpSet = v => { if (AUTO_RP) document.documentElement.dataset.autoreport = v; };
 async function autoReport() {
@@ -2823,6 +2828,7 @@ async function autoReport() {
   try {
     if (!['week', 'month'].includes(AUTO_RP)) return autoRpSet('error: unknown type ' + AUTO_RP);
     if (!S.loaded) return autoRpSet('error: no data');
+    if (!rpAllowed('mgmt')) return autoRpSet('error: this account has no permission for the management report');
     // ‎&tax=incl: المبالغ شاملة ضريبة المبيعات (الافتراضي عند الفتح قبل الضريبة)
     const tax = new URLSearchParams(location.search).get('tax');
     if (tax === 'incl' && S.net) { S.net = false; $('#fTax').value = 'incl'; await makeView(); }
@@ -2949,6 +2955,7 @@ async function buildMgmtReport(r0) {
   $('#reportWrap').scrollTop = 0;
 }
 async function buildReport() {
+  if (!rpAllowed($('#rpStyle').value)) return;
   busy('جارٍ إعداد التقرير…');
   try {
     if ($('#rpStyle').value === 'mgmt') { await buildMgmtReport(rpRange()); return; }
