@@ -1901,7 +1901,7 @@ const STAFF_URL = 'https://njtoxosnabpfbwrqvoxv.supabase.co';
 const STAFF_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5qdG94b3NuYWJwZmJ3cnF2b3h2Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODk4MjIzMDksImV4cCI6MjEwNTM5ODMwOX0.Zih5Cjszh94-Cp8_oDylqfttahScG2lwC9odJVMXUEE';
 let staffClient = null;
 const staffSb = () => staffClient || (staffClient = window.supabase.createClient(STAFF_URL, STAFF_KEY, { auth: { persistSession: true, storageKey: 'zad-staff-expiry' } }));
-const EXP_STATUS = { pending: 'بانتظار المعالجة', discounted: 'تم تخفيضه', returned: 'أُرجع للمورد', damaged: 'تم إتلافه', sold: 'بِيع', moved: 'نُقل للواجهة', checked: 'تم التحقق' };
+const EXP_STATUS = { pending: 'بانتظار المعالجة', discounted: 'تم تخفيضه', returned: 'أُرجع للمورد', damaged: 'تم إتلافه', sold: 'بِيع', moved: 'نُقل للواجهة', checked: 'تم التحقق', warranty: 'بضاعة مكفولة' };
 const EXP = { win: '30', status: 'pending', dept: '', text: '', rows: [] };
 async function renderExpiry() {
   const sbx = staffSb();
@@ -4377,7 +4377,7 @@ $('#impGo').addEventListener('click', async () => {
       await q(`DELETE FROM sales`);
       // البيانات لم تعد من قاعدة البيانات، فالتحديث القادم من المجلد يكون كاملاً
       try { await IDB.del('syncState'); } catch {}
-      S.syncAt = null;
+      S.syncAt = null; S.syncMem = null;
     }
     if (IMP.direct) {
       const hasTax = IMP.cols.includes('tax');
@@ -4625,6 +4625,8 @@ const IDB = {
   get(k) { return this.run('readonly', s => s.get(k)); },
   set(k, v) { return this.run('readwrite', s => s.put(v, k)); },
   del(k) { return this.run('readwrite', s => s.delete(k)); },
+  /** عدة مفاتيح في قراءة واحدة، حتى لا تكتب صفحة أخرى بينها */
+  async getMany(keys) { const db = await this.open(); return new Promise((res, rej) => { const tx = db.transaction('kv'), s = tx.objectStore('kv'), out = []; keys.forEach((k, i) => { const r = s.get(k); r.onsuccess = () => { out[i] = r.result; }; }); tx.oncomplete = () => { db.close(); res(out); }; tx.onerror = () => { db.close(); rej(tx.error); }; }); },
 };
 async function persistSales() {
   if (S.isDemo) return;
@@ -4632,8 +4634,8 @@ async function persistSales() {
     await q(`COPY sales TO 'zad_store.parquet' (FORMAT PARQUET, COMPRESSION SNAPPY)`);
     const buf = await S.db.copyFileToBuffer('zad_store.parquet');
     await S.db.dropFile('zad_store.parquet');
-    await IDB.set('sales', buf);
-    await IDB.set('savedAt', new Date().toISOString());
+    // المبيعات وحالة التحديث في كتابة واحدة، حتى لا تختلف الحالة المحفوظة عن البيانات المحفوظة (صفحتان مفتوحتان مثلاً)
+    await IDB.run('readwrite', s => { s.put(buf, 'sales'); if (S.syncMem) s.put(S.syncMem, 'syncState'); else s.delete('syncState'); return s.put(new Date().toISOString(), 'savedAt'); });
     S.saved = true; updateStatus();
   } catch (e) { console.error(e); toast('تعذر حفظ البيانات على هذا الجهاز. استخدم «حفظ نسخة سريعة» حتى لا تضيع.'); }
 }
@@ -4671,9 +4673,11 @@ async function restoreDeleted() {
   } catch (e) { console.error(e); }
 }
 async function restoreSales() {
-  let buf = null;
-  try { buf = await IDB.get('sales'); } catch (e) { console.error(e); return false; }
+  let buf = null, st = null;
+  try { [buf, st] = await IDB.getMany(['sales', 'syncState']); } catch (e) { console.error(e); return false; }
   if (!buf) return false;
+  // حالة التحديث المرجعية هي ما في ذاكرة هذه الصفحة، وليس آخر ما حفظته صفحة أخرى
+  S.syncMem = st || null; S.syncAt = st?.at;
   busy('جارٍ فتح البيانات المحفوظة…');
   try {
     await restoreDeleted();
@@ -4781,7 +4785,7 @@ async function runSync(interactive) {
     return;
   }
   try { await IDB.set('syncDir', dir); } catch {}
-  let state = null; try { state = await IDB.get('syncState'); } catch {}
+  const state = S.loaded ? S.syncMem || null : null;
   const sig = f => f.size + ':' + f.lastModified;
   // كامل: أول مرة (تُستبدل بيانات Excel)، أو بعد تغيير طريقة التحديث، أو لا توجد بيانات
   const full = !state || state.v !== SYNC_V || !S.loaded || S.isDemo;
@@ -4790,7 +4794,9 @@ async function runSync(interactive) {
     const span = `${dayNames[0].match(/\d{4}-\d{2}-\d{2}/)[0]} إلى ${dayNames.at(-1).match(/\d{4}-\d{2}-\d{2}/)[0]}`;
     if (!confirm(`سيتم استبدال بيانات المبيعات الحالية ببيانات قاعدة البيانات مباشرة (من ${span})، ومعها دليل الأصناف والعائلات من النظام.\n\nالبيانات الجديدة فيها الكلفة الفعلية لكل سطر. متابعة؟`)) return;
   }
-  const changed = Object.keys(files).filter(n => full || state.files[n] !== sig(files[n]));
+  // إصلاح ذاتي: يوم مبيعات أحدث من آخر يوم في البيانات المفتوحة يُقرأ من جديد حتى لو بدا ملفه غير متغيّر
+  const after = n => /^sales-/.test(n) && S.maxDate && n.match(/\d{4}-\d{2}-\d{2}/)[0] > S.maxDate;
+  const changed = Object.keys(files).filter(n => full || state.files[n] !== sig(files[n]) || after(n));
   if (!changed.length) { if (interactive) toast(`البيانات محدّثة، لا يوجد جديد في المجلد. آخر يوم: ${dayNames.at(-1).match(/\d{4}-\d{2}-\d{2}/)[0]}`, 'ok'); return; }
   busy(full ? 'جارٍ تحميل كل البيانات من قاعدة البيانات…' : `جارٍ تحديث ${changed.length} ملف من قاعدة البيانات…`);
   const reg = [];
@@ -4886,10 +4892,10 @@ async function runSync(interactive) {
     await applyMaster();
     S.isDemo = false;
     await onDataLoaded();
+    const at = new Date().toISOString();
+    S.syncMem = { v: SYNC_V, files: Object.fromEntries(Object.entries(files).map(([n, f]) => [n, sig(f)])), at };
     await persistSales();
     if (full || dl.length || ol.length || stockNew) await persistDeleted();
-    const at = new Date().toISOString();
-    await IDB.set('syncState', { v: SYNC_V, files: Object.fromEntries(Object.entries(files).map(([n, f]) => [n, sig(f)])), at });
     S.syncAt = at; updateStatus();
     const last = dayNames.at(-1).match(/\d{4}-\d{2}-\d{2}/)[0];
     toast(full ? `تم تحميل ${nf(S.meta.n)} سطر من قاعدة البيانات (${nf(S.meta.invs)} فاتورة) حتى ${last}، مع الكلفة الفعلية ودليل الأصناف والعائلات من النظام.`
@@ -4910,7 +4916,6 @@ $('#btnSync').onclick = () => syncFromFolder(true);
     $('#status').textContent = 'جاهز — حمّل ملف المبيعات للبدء';
     ['#btnImport', '#btnImport2', '#btnDemo', '#btnDemo2', '#btnSync'].forEach(s => $(s).disabled = false);
     $('#btnSync').hidden = !window.showDirectoryPicker;
-    try { S.syncAt = (await IDB.get('syncState'))?.at; } catch {}
     await restoreSales();
     // إذا سمح المتصفح بالوصول للمجلد دون سؤال، يُحدَّث تلقائياً عند الفتح
     await syncFromFolder(false);
